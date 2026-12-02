@@ -4,9 +4,8 @@
 
 //require
 var mysql = require("mysql"),
-  db = require("../dbschema"),
-  _ = require("lodash"),
-  sqlEscape = require("sql-escape");
+  _ = require("lodash");
+const { buildSummary } = require("../queries");
 
 var data = {};
 
@@ -117,160 +116,42 @@ module.exports = function (app) {
 };
 
 //data queries
-data.filterQuery = function (query, t, req, minSampleCol) {
-  if (req.params.country)
-    query.where(t.country.equals(sqlEscape(req.params.country)));
+function summary(name) {
+  return function (req, res) {
+    let query;
+    try {
+      query = buildSummary(name, req.params, req.query);
+    } catch (error) {
+      if (error.status !== 400) throw error;
+      res.status(400);
+      return data.render(req, res, [{ error: error.message }]);
+    }
+    return data.renderQuery(req, res, query.text, query.values, ["date"]);
+  };
+}
 
-  if (req.query.types) query.where(t.type.in(req.query.types.split(",")));
-
-  if (req.query.tlds) query.where(t.tld.in(req.query.tlds.split(",")));
-
-  if (req.params.group) {
-    //console.log('req.params.group', req.params.group);
-    //console.log('sqlEscape(req.params.group)', sqlEscape(req.params.group));
-    query
-      .select(t[sqlEscape(req.params.group)])
-      .group(t.date, t[sqlEscape(req.params.group)]);
-  } else {
-    query.group(t.date);
-  }
-
-  //This is a bit hacky, but the sql builder library has no way to reference an aggregate column
-  //if(req.query['min-sample']) query.having(t.hosts.gt(req.query['min-sample']));
-  if (req.query["min-sample"] && minSampleCol)
-    query.having(minSampleCol + " >= " + Number(req.query["min-sample"]));
-
-  return query;
-};
-
-data.v6hosts = function (req, res) {
-  var t = db.hostData;
-  //manual hosts6 query as sql builder does not support
-  var query = t.select(
-    t.date,
-    t.hosts.sum().as("hosts"),
-    "SUM(hosts6) + SUM(dualstack) as hosts6"
-  );
-  query = data.filterQuery(query, t, req, "hosts").toQuery();
-  console.log("v6hosts => ", query);
-  data.renderQuery(req, res, query.text, query.values, ["date"]);
-};
-
-data.v6domains = function (req, res) {
-  var t = db.domainPen;
-  var query = t.select(
-    t.date,
-    t.domains.sum().as("domains"),
-    t.domains6.sum().as("domains6"),
-    t.www.sum().as("www"),
-    t.ns.sum().as("ns"),
-    t.mx.sum().as("mx"),
-    t.ntp.sum().as("ntp")
-  );
-  query = data.filterQuery(query, t, req, "domains").toQuery();
-  data.renderQuery(req, res, query.text, query.values, ["date"]);
-};
-
-data.reach = function (req, res) {
-  var t = db.reach;
-  var query = t.select(
-    t.date,
-    t.hosts4.sum().as("hosts4"),
-    t.hosts6.sum().as("hosts6"),
-    t.reach4.sum().as("reach4"),
-    t.reach6.sum().as("reach6")
-  );
-  query = data.filterQuery(query, t, req, "hosts4").toQuery();
-  data.renderQuery(req, res, query.text, query.values, ["date"]);
-};
-
-data.dualstack = function (req, res) {
-  var t = db.hostData;
-  var query = t.select(
-    t.date,
-    t.hosts.sum().as("hosts"),
-    t.hosts4.sum().as("hosts4"),
-    t.hosts6.sum().as("hosts6"),
-    t.dualstack.sum().as("dualstack"),
-    t.noip.sum().as("noip")
-  );
-  query = data.filterQuery(query, t, req, "hosts").toQuery();
-  data.renderQuery(req, res, query.text, query.values, ["date"]);
-};
-
-data.ping = function(req, res){
-	var t = db.hostData;
-	var query = t.select(
-		t.date,
-		t.pinghosts.sum().as('hosts'),
-		t.faster.sum().as('faster'),
-		t.ping4.sum().as('ping4'),
-		t.ping6.sum().as('ping6'),
-		t.hosts4.sum().as('hosts4'),
-		t.hosts6.sum().as('hosts6'),
-		t.dualstack.sum().as('dualstack'),
-	);
-	query = data.filterQuery(query, t, req, 'hosts').toQuery();
-	data.renderQuery(req, res, query.text, query.values, ["date"]);
-};
-
-data.path = function (req, res) {
-  var t = db.hostData;
-  var query = t.select(
-    t.date,
-    t.pathhosts.sum().as("hosts"),
-    t.fewer.sum().as("fewer"),
-    t.hops4.sum().as("hops4"),
-    t.hops6.sum().as("hops6"),
-    "((SUM(hops6) / SUM(dualstack)) / (SUM(hops4) / SUM(dualstack))) as hopratio"
-  );
-  query = data.filterQuery(query, t, req, "hosts").toQuery();
-  data.renderQuery(req, res, query.text, query.values, ["date"]);
-};
+data.v6hosts = summary("hosts");
+data.v6domains = summary("domains");
+data.reach = summary("reach");
+data.dualstack = summary("dualstack");
+data.ping = summary("ping");
+data.path = summary("path");
 
 data.search = function (req, res) {
-  var t = db.domains;
-  var query = t
-    .select(t.domain.distinct())
-    .where(t.domain.like(sqlEscape(req.params.search) + "%"))
-    .limit(20)
-    .toQuery();
-  data.renderQuery(req, res, query.text, query.values);
+  return data.renderQuery(req, res,
+    "SELECT DISTINCT domain FROM Domains WHERE domain LIKE ? ORDER BY domain LIMIT 20",
+    [req.params.search + "%"]);
 };
 
 data.domain = function (req, res) {
-  var t = db.domains;
-  var query = t
-    .select()
-    .where(t.domain.equals(sqlEscape(req.params.domain)))
-    .order(t.date)
-    .toQuery();
-  data.renderQuery(req, res, query.text, query.values, ["date", "domain"]);
+  return data.renderQuery(req, res,
+    "SELECT * FROM Domains WHERE domain = ? ORDER BY date",
+    [req.params.domain], ["date", "domain"]);
 };
 
 data.country = function (req, res) {
-  var t = db.hostData;
   req.params.group = "country";
-  var query = t.select(
-    t.date,
-    t.country,
-    t.hosts.sum().as("hosts"),
-    t.hosts4.sum().as("hosts4"),
-    "SUM(hosts6) + SUM(dualstack) as hosts6",
-    t.hosts6.sum().as("hosts6only"),
-    t.dualstack.sum().as("dualstack"),
-    t.noip.sum().as("noip"),
-    t.pinghosts.sum().as("pinghosts"),
-    t.faster.sum().as("faster"),
-    t.ping4.sum().as("ping4"),
-    t.ping6.sum().as("ping6"),
-    t.pathhosts.sum().as("pathhosts"),
-    t.fewer.sum().as("fewer"),
-    t.hops4.sum().as("hops4"),
-    t.hops6.sum().as("hops6")
-  );
-  query = data.filterQuery(query, t, req, "hosts").toQuery();
-  data.renderQuery(req, res, query.text, query.values, ["date"]);
+  return summary("country")(req, res);
 };
 
 data.error = function (req, res) {
@@ -322,7 +203,7 @@ data.render = function (req, res, result, nest) {
 
 data.renderJSON = function (req, res, result, nest) {
   if (!nest || !result || !result.length) {
-    if (_.size(result[0]) === 1) {
+    if (_.size(result[0]) === 1 && !Object.hasOwn(result[0], "error")) {
       //Just return a list if the result is only one column
       res.json(_.map(result, _.keys(result[0])[0]));
       return;
@@ -337,13 +218,13 @@ data.renderJSON = function (req, res, result, nest) {
   function nestedInsert(obj, columns, c, row) {
     var key = row[columns[c]];
     if (c < columns.length - 1) {
-      if (!obj[key]) obj[key] = {};
+      if (!Object.hasOwn(obj, key)) obj[key] = Object.create(null);
       nestedInsert(obj[key], columns, ++c, row);
     } else {
       obj[key] = _.omit(row, columns);
     }
   }
-  var nested = {};
+  var nested = Object.create(null);
   for (var i = 0; i < result.length; i++) {
     nestedInsert(nested, nest, 0, result[i]);
   }
@@ -372,29 +253,6 @@ var dbConfig = require("../config/dbConfig.json");
 
 var pool = mysql.createPool(dbConfig);
 
-//database query
-data.renderQuery = (req, res, query, vars, nest) => {
-  var result;
-
-  // Check the query after the update of the pingratio and the hopratio
-  console.log(query);
-
-  pool.getConnection(function (err, dbcon) {
-    if (err) {
-      console.log(err);
-      return process.exit();
-    }
-    result = dbcon.query(query, vars, function (err, rows) {
-      if (err) {
-        console.log(err);
-        res.status(400);
-        return data.render(req, res, [err]);
-      }
-      return data.render(req, res, rows, nest);
-    });
-
-    dbcon.release();
-  });
-
-  return result;
-};
+// Release connections after the query completes; return safe request errors.
+const createQueryRenderer = require("../database");
+data.renderQuery = createQueryRenderer(pool, data.render);
