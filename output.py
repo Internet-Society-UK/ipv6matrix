@@ -4,71 +4,98 @@ import mysql.connector
 import globals
 
 def processOutput(conn, outputDir, currentRun, onFeatures, config, tlds, onMetrics, screen):
+    """Export complete TLDs; commit the data and checkpoint together."""
     c = conn.cursor()
-    run_mysql  = (config.get("mysql", "enabled") == "yes")
+    mysqldb = None
     mysqlc = None
     date = currentRun.split("_")[0]
-    if (run_mysql):
-        MYSQL_IP   = config.get("mysql", "mysql_host")
-        MYSQL_USER = config.get("mysql", "mysql_user")
-        MYSQL_PASS = config.get("mysql", "mysql_pass")
-        MYSQL_DB   = config.get("mysql", "mysql_db")
-        mysqldb = mysql.connector.connect(host=MYSQL_IP,user=MYSQL_USER,password=MYSQL_PASS,database=MYSQL_DB)
-        mysqldb.autocommit = False
-        mysqlc = mysqldb.cursor()
-        mysqlc.execute("SELECT DISTINCT(tld) FROM HostData WHERE date = %s", (date, ))
-        for tld in mysqlc:
-            # Allow us to resume by committing a TLD all together, and then removing already committed TLDs
-            print("Removing " + tld[0])
-            tlds.remove(tld[0])
-    for tld in tlds:
-        os.makedirs(f"{outputDir}/{tld}/{currentRun}")
-        if (run_mysql):
-            generateReachability(c, mysqlc, date, tld, screen)
-            generateDomains(c, mysqlc, date, tld, screen)
-        for f in onFeatures:
-            outputFile='%s/%s/%s/%s_%s.log' %(outputDir, tld, currentRun, f, tld) # crawls/com/2021-01-01__17-00-00/MX_com.log
-            if f == 'MX' or f == 'NS':
-                # We need priority for these, and don't need to check if they resolve because they came from DNS queries (so even if n/a n/a they are valid, as long as host != n/a)
-                c.execute(f"select '{f}',  domain, job.host, ip4.ip, ip6.ip, priority from job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host WHERE job.type='{f}' AND job.host != 'n/a' AND job.tld = ?;", (tld, ))
-            elif f == 'WWW' or f == 'NTP':
-                c.execute(f"select '{f}', domain, job.host, ip4.ip, ip6.ip from job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host WHERE job.type='{f}' AND job.tld = ? AND (ip4.ip || ip6.ip != 'n/an/a');", (tld, ))
-            else:
-                screen.info(f"Feature {f} is unimplemented")
-                break
-            output = c.fetchall()
-            writeCSV(outputFile, output)
-            metricDir = '%s/%s/%s' %(outputDir, tld, currentRun)
-            generateHostData(c, mysqlc, date, tld, f, screen)
-            if 'reverse' in onMetrics:
-                processReverse(c, tld, f, metricDir)
-            if 'geoip' in onMetrics:
-                # Ideally the generateHostData would be done here, but if geoip is off we need the data anyway (with ZZ)
-                processGeoIP  (c, tld, f, metricDir)
-            if 'ip6Type' in onMetrics:
-                processIp6Type(c, tld, f, metricDir)
-            if (f == 'MX'):
-                if 'tcp25' in onMetrics:
-                    processTCP(c, tld, f, metricDir, "25")
-                    processTLS(c, tld, f, metricDir)
-            if (f == 'WWW'):
-                if 'tcp80' in onMetrics:
-                    processTCP(c, tld, f, metricDir, "80")
-                if 'tcp443' in onMetrics:
-                    processTCP(c, tld, f, metricDir, "443")
-        if 'ping' in onMetrics:
-            processPing   (c, tld, onFeatures, metricDir, mysqlc, date, screen)
-        if 'path' in onMetrics:
-            processPath   (c, tld, onFeatures, metricDir, mysqlc, date, screen)
-        if (run_mysql):
-            mysqldb.commit()
-        # Add code here to check if SOA enabled
-        processSOAOutput(c, tld, outputDir, currentRun)
-    c.close()
-    if (run_mysql):
-        mysqldb.commit()
-        mysqlc.close()
+    pending = set(tlds)
+    try:
+        if config.getboolean("mysql", "enabled"):
+            mysqldb = mysql.connector.connect(
+                host=config.get("mysql", "mysql_host"),
+                user=config.get("mysql", "mysql_user"),
+                password=config.get("mysql", "mysql_pass"),
+                database=config.get("mysql", "mysql_db"),
+            )
+            mysqldb.autocommit = False
+            mysqlc = mysqldb.cursor()
+            validateExportSchema(mysqlc)
+            mysqlc.execute("SELECT tld FROM CrawlExports WHERE crawl_id = %s", (currentRun,))
+            pending.difference_update(row[0] for row in mysqlc)
+        for tld in sorted(pending):
+            exportTld(c, mysqlc, date, tld, outputDir, currentRun, onFeatures, onMetrics, screen)
+            if mysqldb is not None:
+                mysqlc.execute(
+                    "INSERT INTO CrawlExports (crawl_id, tld, date) VALUES (%s, %s, %s)",
+                    (currentRun, tld, date),
+                )
+                mysqldb.commit()
+    except BaseException:
+        if mysqldb is not None:
+            mysqldb.rollback()
+        raise
+    finally:
+        # A failed export can be retried using the same SQLite connection.
+        for table in ("tempreach", "tmp_ping", "tmp_path"):
+            c.execute(f"DROP TABLE IF EXISTS temp.{table}")
+        c.close()
+        if mysqlc is not None:
+            mysqlc.close()
+        if mysqldb is not None:
+            mysqldb.close()
 
+
+def validateExportSchema(mysqlc):
+    tables = {"domains", "domainpenetration", "hostdata", "reachability", "crawlexports"}
+    mysqlc.execute("SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()")
+    engines = {name.lower(): engine for name, engine in mysqlc}
+    if any((engines.get(table) or "").lower() != "innodb" for table in tables):
+        raise RuntimeError("Export requires InnoDB tables and CrawlExports; apply webserver/migrations/001_transactional_exports.sql first")
+
+
+def exportTld(c, mysqlc, date, tld, outputDir, currentRun, onFeatures, onMetrics, screen):
+    metricDir = f"{outputDir}/{tld}/{currentRun}"
+    os.makedirs(metricDir, exist_ok=True)
+    if mysqlc is not None:
+        generateReachability(c, mysqlc, date, tld, screen)
+        generateDomains(c, mysqlc, date, tld, screen)
+    for f in onFeatures:
+        outputFile='%s/%s/%s/%s_%s.log' %(outputDir, tld, currentRun, f, tld) # crawls/com/2021-01-01__17-00-00/MX_com.log
+        if f == 'MX' or f == 'NS':
+            # We need priority for these, and don't need to check if they resolve because they came from DNS queries (so even if n/a n/a they are valid, as long as host != n/a)
+            c.execute(f"select '{f}',  domain, job.host, ip4.ip, ip6.ip, priority from job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host WHERE job.type='{f}' AND job.host != 'n/a' AND job.tld = ?;", (tld, ))
+        elif f == 'WWW' or f == 'NTP':
+            c.execute(f"select '{f}', domain, job.host, ip4.ip, ip6.ip from job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host WHERE job.type='{f}' AND job.tld = ? AND (ip4.ip || ip6.ip != 'n/an/a');", (tld, ))
+        else:
+            screen.info(f"Feature {f} is unimplemented")
+            break
+        output = c.fetchall()
+        writeCSV(outputFile, output)
+        metricDir = '%s/%s/%s' %(outputDir, tld, currentRun)
+        generateHostData(c, mysqlc, date, tld, f, screen)
+        if 'reverse' in onMetrics:
+            processReverse(c, tld, f, metricDir)
+        if 'geoip' in onMetrics:
+            # Ideally the generateHostData would be done here, but if geoip is off we need the data anyway (with ZZ)
+            processGeoIP  (c, tld, f, metricDir)
+        if 'ip6Type' in onMetrics:
+            processIp6Type(c, tld, f, metricDir)
+        if (f == 'MX'):
+            if 'tcp25' in onMetrics:
+                processTCP(c, tld, f, metricDir, "25")
+                processTLS(c, tld, f, metricDir)
+        if (f == 'WWW'):
+            if 'tcp80' in onMetrics:
+                processTCP(c, tld, f, metricDir, "80")
+            if 'tcp443' in onMetrics:
+                processTCP(c, tld, f, metricDir, "443")
+    if 'ping' in onMetrics:
+        processPing   (c, tld, onFeatures, metricDir, mysqlc, date, screen)
+    if 'path' in onMetrics:
+        processPath   (c, tld, onFeatures, metricDir, mysqlc, date, screen)
+    if "soa" in onMetrics:
+        processSOAOutput(c, tld, outputDir, currentRun)
 
 def generateReachability(c, mysqlc, date, tld, screen):
     c.execute("CREATE TEMPORARY TABLE tempreach (domain, host, country, type, ip4, ip6, tcp80_4, tcp80_6, tcp443_4, tcp443_6, tcp25_4, tcp25_6, UNIQUE(type, domain, host));")
@@ -87,6 +114,7 @@ def generateReachability(c, mysqlc, date, tld, screen):
 
             except Exception as e:
                 screen.info(e)
+                raise
     c.execute("DROP TABLE tempreach")
 
 def generateDomains(c, mysqlc, date, tld, screen):
@@ -118,16 +146,7 @@ def generateDomains(c, mysqlc, date, tld, screen):
     while domains:
         domains   = [(row[0],) + ("ZZ" if row[1] == "n/a" else row[1],) + (row[2:]) for row in domains]
         insertData = [(date,)+row for row in domains]
-        count = 1
-        while count <= 3:
-            try:
-                mysqlc.executemany("INSERT INTO Domains (date, domain, country, www_hosts, www_hosts6, ns_hosts, ns_hosts6, mx_hosts, mx_hosts6, ntp_hosts, ntp_hosts6, http4, http6, https4, https6, smtp4, smtp6) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", insertData)
-                break
-            except Exception as e:
-                screen.info("Exception " + str(e) + " inserting into Domains")
-                if count == 3:
-                    screen.info("Aborting")
-                count = count + 1
+        mysqlc.executemany("INSERT INTO Domains (date, domain, country, www_hosts, www_hosts6, ns_hosts, ns_hosts6, mx_hosts, mx_hosts6, ntp_hosts, ntp_hosts6, http4, http6, https4, https6, smtp4, smtp6) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", insertData)
         #calculate domain penetration for each type
         for row in domains:
             if row[1] not in penData: penData[row[1]] = [0,0,0,0,0,0]
@@ -142,15 +161,7 @@ def generateDomains(c, mysqlc, date, tld, screen):
         domains = c.fetchmany(chunk_size)
     #build and insert domain pen for each country
     insertData = [(date,tld,country)+tuple(data) for country, data in penData.items()]
-    count = 1
-    while count <= 3:
-        try:
-            mysqlc.executemany("INSERT INTO DomainPenetration (date, tld, country, domains, domains6, www, ns, mx, ntp) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)",insertData)
-            break
-        except Exception as e:
-            if count == 3:
-                screen.info("Exception " + str(e) + " inserting into DomainPenetration")
-            count = count + 1
+    mysqlc.executemany("INSERT INTO DomainPenetration (date, tld, country, domains, domains6, www, ns, mx, ntp) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)", insertData)
 
 def generateHostData(c, mysqlc, date, tld, feature, screen):
     # Generate HostData
@@ -176,6 +187,7 @@ def generateHostData(c, mysqlc, date, tld, feature, screen):
         except Exception as e:
             screen.info("Exception inserting %s into HostData" % str((date,tld,feature)+row))
             screen.info(e)
+            raise
 
 def writeCSV(outputFile, output):
     with open(outputFile, 'w') as f:
@@ -234,30 +246,22 @@ def processSOAOutput(c, tld, outputDir, currentRun):
     f.close()
 
 def processPing(c, tld, onFeatures, outputDir, mysqlc, date, screen):
-    # I want to start by saying I'm not proud of this code, but it works
-    # The ping data is stored by IP in SQLite, so obviously different rows for ip4 and ip6
-    # The output needs to be one row, with the IP4 first, then the IP6 after:
-    # "ping", domain, job.host, ip4, ip6, count, min4, avg4, max4, mdev4, min6, avg6, max6, mdev6
-    # Ideally I could just do:
-    # SELECT 'ping', domain, job.host, ip4.ip, ip6.ip, (SELECT count, min, avg, max, mdev FROM ping WHERE ip=ip4.ip),
-    #                                                  (SELECT count, min, avg, max, mdev FROM ping WHERE ip=ip6.ip)
-    #                                                  FROM job NATURAL JOIN ip4 JOIN ip6 ON job.host = ip6.host WHERE job.type="WWW" AND job.domain LIKE "%.com";
-    # But SQLite won't let me subselect more than one column, and joining to the same table twice results in duplicates
-    # Next option is to bring the data back as two separate lists and join them in Python
-    # However we'd be looking at storing two arrays of 1M+ rows, could be memory issues
-    # Another alterative would be to select the IP4 data, then query each row in place to get the IP6 data
-    # However we'd be looking at 1M+ extra SQLite rows, plus slower iterating
-    # So I decided to go for the previous option, however get SQLite to run the additional queries itself
-    # This way, we only get the rows back once, from a temporary table, and can process them as CSV as normal.
-    # This is done by creating a temporary table with a primary key, inserting the majority of the data in,
-    # then deliberately causing a primary key clash and using conflict resolution to update the columns.
-    # It's ugly, but it works, and seemed like the least ugly option.
-    c.execute("CREATE TEMPORARY TABLE tmp_ping (host PRIMARY KEY, type, ip4, ip6, country_code, count, min4, avg4, max4, mdev4, min6, avg6, max6, mdev6);")
-    c.execute("INSERT INTO tmp_ping (host, type, ip4, country_code, ip6, count, min4, avg4, max4, mdev4) SELECT job.host, job.type, ip4.ip, ip4.country_code, ip6.ip, p4.count, p4.min, p4.avg, p4.max, p4.mdev from job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host JOIN ping p4 ON p4.ip=ip4.ip WHERE job.tld = ? GROUP BY job.host;", (tld, ))
-    c.execute("INSERT INTO tmp_ping (host, min6, avg6, max6, mdev6) SELECT job.host, p6.min, p6.avg, p6.max, p6.mdev from job JOIN ip6 ON job.host = ip6.host JOIN ping p6 ON p6.ip=ip6.ip WHERE job.tld = ? ON CONFLICT (tmp_ping.host) DO UPDATE SET min6=excluded.min6, avg6=excluded.avg6, max6=excluded.avg6, mdev6=excluded.mdev6;", (tld, ))
-    c.execute("CREATE INDEX IF NOT EXISTS type ON tmp_ping(type);")
+    # One row per host AND service type; shared NS/MX/WWW hosts must
+    # contribute to each service without multiplying their CSV rows.
+    c.execute("""CREATE TEMPORARY TABLE tmp_ping AS
+        SELECT DISTINCT job.host, job.type, ip4.ip AS ip4, ip6.ip AS ip6,
+            ip4.country_code, p4.count,
+            p4.min AS min4, CAST(NULLIF(p4.avg, 'n/a') AS REAL) AS avg4,
+            p4.max AS max4, p4.mdev AS mdev4,
+            p6.min AS min6, CAST(NULLIF(p6.avg, 'n/a') AS REAL) AS avg6,
+            p6.max AS max6, p6.mdev AS mdev6
+        FROM job JOIN ip4 ON job.host = ip4.host
+        JOIN ip6 ON job.host = ip6.host
+        JOIN ping p4 ON p4.ip = ip4.ip JOIN ping p6 ON p6.ip = ip6.ip
+        WHERE job.tld = ?""", (tld,))
+    c.execute("CREATE UNIQUE INDEX tmp_ping_host_type ON tmp_ping(host, type)")
     for feature in onFeatures:
-        c.execute("SELECT 'ping', domain, job.host, ip4, ip6, count, min4, avg4, max4, mdev4, min6, avg6, max6, mdev6 FROM job JOIN tmp_ping ON job.host = tmp_ping.host WHERE (ip4 || ip6 != 'n/an/a') AND job.type=? AND job.tld = ?;", (feature, tld))
+        c.execute("SELECT 'ping', domain, job.host, ip4, ip6, count, COALESCE(min4, 'n/a'), COALESCE(avg4, 'n/a'), COALESCE(max4, 'n/a'), COALESCE(mdev4, 'n/a'), COALESCE(min6, 'n/a'), COALESCE(avg6, 'n/a'), COALESCE(max6, 'n/a'), COALESCE(mdev6, 'n/a') FROM job JOIN tmp_ping ON job.host = tmp_ping.host AND job.type = tmp_ping.type WHERE (ip4 || ip6 != 'n/an/a') AND job.type=? AND job.tld = ?;", (feature, tld))
         outputFile='%s/%s_%s.log' %(outputDir, f"ping_{feature}", tld) # crawls/com/2021-01-01__17-00-00/ping_WWW_com.log
         output = c.fetchall()
         writeCSV(outputFile, output)
@@ -271,16 +275,17 @@ def processPing(c, tld, onFeatures, outputDir, mysqlc, date, screen):
 
     # I know this is a duplicate loop, but needed the ZZ setting first
     for feature in onFeatures:
-        c.execute("SELECT COUNT() as pinghosts, SUM(avg4>avg6) as faster, TOTAL(avg4) as ping4, TOTAL(avg6) as ping6, ifnull(country_code, 'ZZ') as country FROM tmp_ping WHERE avg4 NOT NULL AND avg6 NOT NULL AND type = ? GROUP BY country_code;", (feature, ))
+        c.execute("SELECT COUNT() as pinghosts, SUM(avg4>avg6) as faster, TOTAL(avg4) as ping4, TOTAL(avg6) as ping6, ifnull(country_code, 'ZZ') as country FROM tmp_ping WHERE avg4 IS NOT NULL AND avg6 IS NOT NULL AND type = ? GROUP BY country_code;", (feature, ))
         for row in c:
             try:
                 mysqlc.execute("UPDATE HostData SET pinghosts=%s, faster=%s, ping4=%s, ping6=%s WHERE country=%s AND date=%s AND tld=%s AND type=%s", row + (date,tld,feature))
             except Exception as e:
                 screen.info("Exception inserting %s into HostData" % str(row[0:-1]+(date,tld,feature)))
+                raise
 
     query =   "SELECT d.domain, "
-    query += "(SELECT IFNULL(SUM(avg4>avg6),0) as faster FROM job JOIN tmp_ping ON job.host = tmp_ping.host WHERE job.domain=d.domain AND avg4 != 'n/a' AND avg6 != 'n/a') as faster, "
-    query += "(SELECT IFNULL(SUM(avg6)/SUM(avg4),0) as pingratio FROM job JOIN tmp_ping ON job.host = tmp_ping.host WHERE job.domain=d.domain AND avg4 != 'n/a' AND avg6 != 'n/a') as pingratio "
+    query += "(SELECT IFNULL(SUM(avg4>avg6),0) as faster FROM job JOIN tmp_ping ON job.host = tmp_ping.host AND job.type = tmp_ping.type WHERE job.domain=d.domain AND avg4 IS NOT NULL AND avg6 IS NOT NULL) as faster, "
+    query += "(SELECT IFNULL(SUM(avg6)/NULLIF(SUM(avg4), 0),0) as pingratio FROM job JOIN tmp_ping ON job.host = tmp_ping.host AND job.type = tmp_ping.type WHERE job.domain=d.domain AND avg4 IS NOT NULL AND avg6 IS NOT NULL) as pingratio "
     query += "FROM (SELECT domain as domain from job WHERE job.tld = ?) as d;"
     c.execute(query, (tld, ))
     updateData = c.fetchall()
@@ -289,18 +294,25 @@ def processPing(c, tld, onFeatures, outputDir, mysqlc, date, screen):
     try:
         mysqlc.executemany("UPDATE Domains SET faster = %s, pingratio = %s WHERE domain = %s AND date = %s", updateData)
     except Exception as e:
-        screen.info("Exception " + e + " inserting into Domains")
+        screen.info("Exception " + str(e) + " inserting into Domains")
+        raise
     updateData = None
     c.execute("DROP TABLE tmp_ping")
 
 def processPath(c, tld, onFeatures, outputDir, mysqlc, date, screen):
-    # Need to do the same as ping again here
-    c.execute("CREATE TEMPORARY TABLE tmp_path (host PRIMARY KEY, type, ip4, ip6, country_code, mtu4, hops4, path4, mtu6, hops6, path6);")
-    c.execute("INSERT INTO tmp_path (host, type, ip4, country_code, ip6, mtu4, hops4, path4) SELECT job.host, job.type, ip4.ip, ip4.country_code, ip6.ip, p4.mtu, p4.hops, p4.path from job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host JOIN tracert p4 ON p4.ip=ip4.ip WHERE job.tld = ? GROUP BY job.host;", (tld, ))
-    c.execute("INSERT INTO tmp_path (host, mtu6, hops6, path6) SELECT job.host, p6.mtu AS mtu, p6.hops, p6.path from job JOIN ip6 ON job.host = ip6.host JOIN tracert p6 ON p6.ip=ip6.ip WHERE job.tld = ? ON CONFLICT (tmp_path.host) DO UPDATE SET mtu6=excluded.mtu6, hops6=excluded.hops6, path6=excluded.path6;", (tld, ))
-    c.execute("CREATE INDEX IF NOT EXISTS type ON tmp_path(type);")
+    c.execute("""CREATE TEMPORARY TABLE tmp_path AS
+        SELECT DISTINCT job.host, job.type, ip4.ip AS ip4, ip6.ip AS ip6,
+            ip4.country_code, p4.mtu AS mtu4,
+            CAST(NULLIF(p4.hops, 'n/a') AS INTEGER) AS hops4, p4.path AS path4,
+            p6.mtu AS mtu6, CAST(NULLIF(p6.hops, 'n/a') AS INTEGER) AS hops6,
+            p6.path AS path6
+        FROM job JOIN ip4 ON job.host = ip4.host
+        JOIN ip6 ON job.host = ip6.host
+        JOIN tracert p4 ON p4.ip = ip4.ip JOIN tracert p6 ON p6.ip = ip6.ip
+        WHERE job.tld = ?""", (tld,))
+    c.execute("CREATE UNIQUE INDEX tmp_path_host_type ON tmp_path(host, type)")
     for feature in onFeatures:
-        c.execute("SELECT 'path', domain, job.host, ip4, ip6, mtu4, hops4, hops4, path4, mtu6, hops6, hops6, path6 FROM job JOIN tmp_path ON job.host = tmp_path.host WHERE (ip4 || ip6 != 'n/an/a') AND job.type=? AND job.tld = ?;", (feature, tld))
+        c.execute("SELECT 'path', domain, job.host, ip4, ip6, COALESCE(mtu4, 'n/a'), COALESCE(hops4, 'n/a'), COALESCE(hops4, 'n/a'), COALESCE(path4, 'n/a'), COALESCE(mtu6, 'n/a'), COALESCE(hops6, 'n/a'), COALESCE(hops6, 'n/a'), COALESCE(path6, 'n/a') FROM job JOIN tmp_path ON job.host = tmp_path.host AND job.type = tmp_path.type WHERE (ip4 || ip6 != 'n/an/a') AND job.type=? AND job.tld = ?;", (feature, tld))
         outputFile='%s/%s_%s.log' %(outputDir, f"path_{feature}", tld) # crawls/com/2021-01-01__17-00-00/path_WWW_com.log
         output = c.fetchall()
         writeCSV(outputFile, output)
@@ -313,16 +325,17 @@ def processPath(c, tld, onFeatures, outputDir, mysqlc, date, screen):
     c.execute("DELETE FROM tmp_path WHERE country_code = 'ZZ'") # 2022-02-16 - ZZ should be excluded from stats
 
     for feature in onFeatures:
-        c.execute("SELECT COUNT() as pathhosts, SUM(hops4>hops6) as fewer, SUM(hops4) as hops4, SUM(hops6) as hops6, ifnull(country_code, 'ZZ') as country FROM tmp_path WHERE hops4 != 'n/a' AND hops6 != 'n/a' AND type = ? GROUP BY country_code;", (feature, ))
+        c.execute("SELECT COUNT() as pathhosts, SUM(hops4>hops6) as fewer, SUM(hops4) as hops4, SUM(hops6) as hops6, ifnull(country_code, 'ZZ') as country FROM tmp_path WHERE hops4 IS NOT NULL AND hops6 IS NOT NULL AND type = ? GROUP BY country_code;", (feature, ))
         for row in c:
             try:
                 mysqlc.execute("UPDATE HostData SET pathhosts=%s, fewer=%s, hops4=%s, hops6=%s WHERE country=%s AND date=%s AND tld=%s AND type=%s", row + (date,tld,feature))
             except Exception as e:
                 screen.info("Exception inserting %s into HostData" % str(row[0:-1]+(date,tld,feature)))
+                raise
 
     query =   "SELECT d.domain, "
-    query +=  "(SELECT IFNULL(SUM(hops4>hops6),0) as fewer FROM job JOIN tmp_path ON job.host = tmp_path.host WHERE job.domain=d.domain AND hops4 != 'n/a' AND hops6 != 'n/a') as fewer, "
-    query +=  "(SELECT IFNULL(TOTAL(hops6)/TOTAL(hops4), 0) as hopratio FROM job JOIN tmp_path ON job.host = tmp_path.host WHERE job.domain=d.domain AND hops4 != 'n/a' AND hops6 != 'n/a') as hopratio "
+    query +=  "(SELECT IFNULL(SUM(hops4>hops6),0) as fewer FROM job JOIN tmp_path ON job.host = tmp_path.host AND job.type = tmp_path.type WHERE job.domain=d.domain AND hops4 IS NOT NULL AND hops6 IS NOT NULL) as fewer, "
+    query +=  "(SELECT IFNULL(TOTAL(hops6)/NULLIF(TOTAL(hops4), 0), 0) as hopratio FROM job JOIN tmp_path ON job.host = tmp_path.host AND job.type = tmp_path.type WHERE job.domain=d.domain AND hops4 IS NOT NULL AND hops6 IS NOT NULL) as hopratio "
     query += "FROM (SELECT domain as domain from job WHERE job.tld = ?) as d;"
     c.execute(query, (tld, ))
     updateData = c.fetchall()
@@ -331,6 +344,7 @@ def processPath(c, tld, onFeatures, outputDir, mysqlc, date, screen):
     try:
         mysqlc.executemany("UPDATE Domains SET fewer = %s, hopratio = %s WHERE domain = %s AND date = %s", updateData)
     except Exception as e:
-        screen.info("Exception " + e + " inserting into Domains")
+        screen.info("Exception " + str(e) + " inserting into Domains")
+        raise
     updateData = None
     c.execute("DROP TABLE tmp_path")

@@ -31,8 +31,9 @@ CREATE TABLE `DomainPenetration` (
   `www` int NOT NULL DEFAULT '0',
   `mx` int NOT NULL DEFAULT '0',
   `ns` int NOT NULL DEFAULT '0',
-  `ntp` int NOT NULL DEFAULT '0'
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
+  `ntp` int NOT NULL DEFAULT '0',
+  PRIMARY KEY (`date`,`country`,`tld`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -64,8 +65,9 @@ CREATE TABLE `Domains` (
   `pingratio` float NOT NULL DEFAULT '0',
   `fewer` int NOT NULL DEFAULT '0',
   `hopratio` float NOT NULL DEFAULT '0',
+  PRIMARY KEY (`date`,`domain`),
   KEY `domainsfull` (`domain`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -97,7 +99,7 @@ CREATE TABLE `HostData` (
   KEY `country` (`country`),
   KEY `hosts` (`hosts`),
   KEY `date` (`date`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -115,8 +117,9 @@ CREATE TABLE `Reachability` (
   `hosts4` int NOT NULL,
   `hosts6` int NOT NULL,
   `reach4` int NOT NULL,
-  `reach6` int NOT NULL
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
+  `reach6` int NOT NULL,
+  PRIMARY KEY (`date`,`country`,`tld`,`service`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
 
@@ -129,3 +132,11 @@ CREATE TABLE `Reachability` (
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
 -- Dump completed on 2021-08-20 10:26:08
+
+-- Export checkpoint, committed in the same transaction as the summary rows.
+CREATE TABLE `CrawlExports` (
+  `crawl_id` varchar(64) NOT NULL,
+  `tld` varchar(64) NOT NULL,
+  `date` date NOT NULL,
+  PRIMARY KEY (`crawl_id`, `tld`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -1,30 +1,23 @@
 # ISOC IPv6 Crawler Instructions
 ## Crawler
 ### Installation and Requirements
-The crawler can be downloaded from <git link here once ready>
-It requires Python3 and the following dependencies:
+Use Python 3.11 or newer on Linux. CI is configured to check Python 3.11 and 3.13.
+
+```sh
+git clone https://github.com/Internet-Society-UK/ipv6matrix.git
+cd ipv6matrix
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+cp config.props.example config.props
 ```
-pip install aiosmtplib
-pip install geoip2
-pip install mtrpacket
-pip install dnspython
-pip install icmplib
-pip install IPy
-pip install mysql-connector-python
-```
 
-Due to traceroute and ping needing to open raw sockets, the following privilege will need to be granted to python3 if not running as root (please note this permission will apply to any Python3 script on the machine:
-`setcap cap_net_raw+ep $(realpath $(which python3))`
-
-Finally, due to a bug in dnspython, a library will need patching manually to prevent intermittent DNS exceptions (around 1 in 1000). The location of the file will differ depending on pip installations and Python subversions but it will be something like:
-`~/.local/lib/python3.9/site-packages/dns/_asyncio_backend.py`
-
-On line 28:
-`	if self.recvfrom:`
-Needs to be:
-`	if self.recvfrom and not self.recvfrom.done():`
-
-Note this may have already been updated, it was reported as a bug and patched: https://github.com/rthalley/dnspython/issues/740
+The pinned dependencies include the DNS fix; do not edit installed library files.
+Traceroute also requires the `mtr-packet` executable from your distribution's mtr package.
+Ping and traceroute require raw socket privileges. Run the crawler as a dedicated
+Linux service account with `CAP_NET_RAW` granted to that service. Avoid granting
+capabilities to the system Python executable, which affects unrelated scripts.
+Activate the virtual environment before invoking `./runCrawler`.
 
 Additionally, GeoIP2 databases are needed. To download them you’ll need a free account with Maxmind: https://dev.maxmind.com/geoip/geolite2-free-geolocation-data?lang=en
 Then download the mmdb formats of  GeoLite2-City and GeoLite2-ASN  and set the location in config.props:
@@ -47,8 +40,8 @@ ip6_local = 2a00:1098:88:b3::2:1
 This is for traceroute, as the starting IP needs to be set and trying to determine this programmatically proved to be unreliable - sometimes taking the wrong interface - unless an external connection was made, and I didn’t want to rely on connectivity of an external provider.
 
 Please also set the name servers to use in `globals.py`:
-`NAMESERVERS = [ "::1" ]`
-We recommend running a local resolver to save overloading your provider, but any nameservers provided here will be used. Note that if this isn’t updated, and ::1 isn’t available, the crawler will still run but return n/a for everything.
+`NAMESERVERS = [ "127.0.0.1" ]`
+We recommend running a local resolver to save overloading your provider, but any nameservers provided here will be used. The crawler waits while its resolver health check fails; transient record lookup failures stop the feature stage so it can be retried.
 
 The MySQL configuration under `[mysql]` is for where to write summary data for the webserver. Due to how long this takes to import, I recommend using a staging database for this, and importing to the live site later (covered below).
 
@@ -74,22 +67,60 @@ INSERT INTO ipv6matrix.Domains SELECT * FROM ipv6matrix_staging.Domains;
 INSERT INTO ipv6matrix.DomainPenetration SELECT * FROM ipv6matrix_staging.DomainPenetration;
 INSERT INTO ipv6matrix.HostData SELECT * FROM ipv6matrix_staging.HostData;
 INSERT INTO ipv6matrix.Reachability SELECT * FROM ipv6matrix_staging.Reachability;
+INSERT INTO ipv6matrix.CrawlExports SELECT * FROM ipv6matrix_staging.CrawlExports;
 COMMIT;
 ```
 
-Once you’re happy the data is showing, delete the tables:
+Once you have verified the data and backed it up, clear staging. `TRUNCATE`
+auto-commits in MySQL; it cannot be rolled back by wrapping it in a transaction.
 ```
-BEGIN;
 TRUNCATE TABLE ipv6matrix_staging.Domains;
 TRUNCATE TABLE ipv6matrix_staging.DomainPenetration;
 TRUNCATE TABLE ipv6matrix_staging.HostData;
 TRUNCATE TABLE ipv6matrix_staging.Reachability;
-COMMIT;
+TRUNCATE TABLE ipv6matrix_staging.CrawlExports;
 ```
 ### Resuming a crawl
-If `ips.db` already exists, the crawler assumes that the previous crawl either crashed or was killed, and attempts to resume. It first removes any domains from the list to be crawled if they already exist in the `jobs` table. It then only processes IPs hosts which have a null `ip6.ip` (if IPv6 failed it would be “n/a”).
+If `ips.db` exists, the crawler retains its original run ID and resumes each
+configured feature independently. A `(domain, feature)` checkpoint is committed
+with its DNS jobs after a complete chunk succeeds. Partial results from older
+versions are replaced before that feature is checkpointed. NTP does not have to
+be enabled for recovery to work. Do not change feature configuration or input
+files while resuming a run. Only one crawler should use a given `ips.db`.
 
-If you don’t want this to happen, remove or rename ips.db.
+MySQL exports commit one TLD at a time, together with a `CrawlExports` checkpoint.
+A failed TLD is rolled back and can be retried; completed TLDs are skipped.
+CSV files for an incomplete TLD are overwritten on retry, so a partial directory
+is not evidence that an export completed. An export error leaves `ips.db` in place.
+The archive is created only after all output succeeds.
+
+The existing web API stores daily summaries, so only one independent crawl per
+date can be published to a database. Starting another crawl for the same date
+will raise a duplicate-key error rather than merge or overwrite previous results.
+To start a new crawl, archive or rename `ips.db` first.
+
+### Upgrading an existing MySQL database
+
+Back up both staging and live databases, stop imports, and check these queries
+for duplicate keys before applying the migration:
+
+```sql
+SELECT date, domain, COUNT(*) FROM Domains GROUP BY date, domain HAVING COUNT(*) > 1;
+SELECT date, country, tld, COUNT(*) FROM DomainPenetration GROUP BY date, country, tld HAVING COUNT(*) > 1;
+SELECT date, country, tld, service, COUNT(*) FROM Reachability GROUP BY date, country, tld, service HAVING COUNT(*) > 1;
+```
+
+Resolve any duplicates using your archived crawl data. The migration does not
+delete or select between conflicting historical measurements. Apply
+`webserver/migrations/001_transactional_exports.sql` once to each database.
+MySQL DDL auto-commits; if interrupted, inspect which statements completed before
+continuing. Use `webserver/ipv6matrix.sql` only to initialise a new database;
+its `DROP TABLE` statements are unsuitable for upgrading existing data.
+
+Legacy partial exports have no reliable completion marker. Rebuild them from the
+archived SQLite data into a clean staging database rather than inferring success
+from the presence of `HostData` rows. The exporter refuses non-InnoDB tables.
+These changes correct future exports; they do not modify existing published data.
 
 ### SQLite Schema
 The schema is as follows:
@@ -98,7 +129,9 @@ CREATE TABLE soa  (host, primaryBySOA, primaryByRank, primaryInHouse, secondary,
 CREATE TABLE ip4  (host, ip, asn, city, region_name, country_code, longitude, latitude);
 CREATE TABLE ip6  (host, ip, valid, id, type);
 CREATE TABLE job  (type, domain, host, priority, UNIQUE(type, domain, host));
-CREATE TABLE ping (ip PRIMARY KEY, count, min, avg, max, mdev);
+CREATE TABLE ping (ip TEXT PRIMARY KEY, count INTEGER, min REAL, avg REAL, max REAL, mdev REAL);
+CREATE TABLE feature_state (domain TEXT, feature TEXT, PRIMARY KEY(domain, feature));
+CREATE TABLE crawl_run (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), run_id TEXT NOT NULL);
 CREATE TABLE rdns (ip PRIMARY KEY, reverse);
 CREATE TABLE tcp  (ip PRIMARY KEY, port25, port80, port443, starttls);
 CREATE TABLE tracert (ip PRIMARY KEY, mtu, hops, path);
@@ -117,7 +150,7 @@ Finally, there are a number of tables for IP analysis - `ping`, `dns`, `tcp` (fo
 * Everything else can be restored from git.
 
 ## Webserver
-The webserver can be downloaded from <git repo needed here>
+The webserver is in the `webserver/` directory of this repository.
 
 ### Apache Configuration
 First enable proxying:
@@ -127,7 +160,7 @@ First enable proxying:
 Overwrite the default vhost (feel free to customise this):
 ```
 <VirtualHost *:80>
-	ProxyRequests On
+	ProxyRequests Off
 	ProxyPass / http://localhost:3000/
 	ProxyPassReverse / http://localhost:3000/
 </VirtualHost>
@@ -136,10 +169,9 @@ Overwrite the default vhost (feel free to customise this):
 Restart apache2. Probably either `systemctl restart httpd` or `systemctl restart apache2`
 
 ### Node configuration
-Install node (instructions for Debian):
-`curl -sL https://deb.nodesource.com/setup_16.x | bash`
-`apt-get update`
-`apt-get install nodejs`
+Install Node.js 22 or 24 and npm 10 or newer using your platform's supported
+installation method. In `webserver/`, run `npm ci` to install the locked packages.
+Use `npm run dev` for native watch mode or `npm start` for production.
 
 Install pm2:
 `npm install pm2 -g`
@@ -150,8 +182,11 @@ Create a directory for node to run from:
 Create a user to run node as:
 `useradd -d /var/www/node node`
 
-Clone the gitlab repo into `/var/www/node/webserver` (instructions not provided as this will differ depending on the repository used and access options), but ensure the entire directory is owned by node:node:
-`chown -R node:node /var/www/node/webserver` 
+Clone the complete repository, then give the service user ownership:
+```sh
+git clone https://github.com/Internet-Society-UK/ipv6matrix.git /var/www/node/ipv6matrix
+chown -R node:node /var/www/node/ipv6matrix
+```
 
 Next install MySQL. Instructions for this are outside scope, but wherever you choose to install it, create the required tables with `ipv6matrix.sql`, configure a user, and add the connection details into `config/dbConfig.json` in the form:
 ```
@@ -164,17 +199,19 @@ Next install MySQL. Instructions for this are outside scope, but wherever you ch
 ```
 
 
-`su node —shell=/bin/bash`
-`cd /var/www/node/webserver`
-`pm2 start server.js`
+`su node --shell=/bin/bash`
+`cd /var/www/node/ipv6matrix/webserver`
+`npm ci`
+`NODE_ENV=production pm2 start server.js --name ipv6matrix`
+`pm2 save`
 
 You should now see the server running:
 `pm2 list`
 
-It can be stopped and started with `pm2 start server` and `pm2 stop server` respectively.
+It can be stopped and started with `pm2 start ipv6matrix` and `pm2 stop ipv6matrix` respectively.
 
 To ensure it comes up after a reboot, run as root:
-`/usr/local/bin pm2 startup -u safeuser`
+`/usr/local/bin pm2 startup -u node`
 
 You’ll need to manually edit the systemd as the above command expects sudo to set the paths correctly, which it didn’t have.
 
@@ -189,3 +226,24 @@ Then: `systemctl daemon-reload`.
 
 The app should now automatically restart, and come back after reboot, without needing root.
 
+
+## Verification
+
+With the Python virtual environment active:
+
+```sh
+python -m unittest discover -s tests -v
+cd webserver
+npm ci --ignore-scripts
+npm test
+```
+
+The offline tests do not probe external hosts or require raw socket privileges.
+The optional MySQL integration tests create and drop disposable databases named
+`ipv6matrix_test_<random>`. Enable them with `MYSQL_TEST_HOST`,
+`MYSQL_TEST_USER`, `MYSQL_TEST_PASSWORD`, and optionally `MYSQL_TEST_PORT`, using
+an isolated test server and an account that can create databases. CI is configured to run these
+against MySQL 8.0, including migration, rollback, and resume checks.
+
+Run the webserver under an unprivileged account from startup. It does not switch
+accounts after binding its socket, and refuses to start as root.

@@ -9,8 +9,8 @@ html
     link(rel='stylesheet', href='https://fonts.googleapis.com/css?family=Open+Sans:300italic,400,600')
     link(rel='stylesheet', href='/css/style.css')
     link(rel='stylesheet', href='/css/fontello.css')
-    - if(debug)
-      script window.DEBUG = #{debug}
+    - if(clientDebug)
+      script window.DEBUG = #{clientDebug}
     block head
   body
     header#header.container-full.clearfix

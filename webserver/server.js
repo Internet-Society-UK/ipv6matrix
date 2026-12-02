@@ -6,9 +6,6 @@ const methodOverride = require('method-override');
 const morgan = require('morgan');
 const errorHandler = require('errorhandler');
 
-const nodeUserGid = "node";
-const nodeUserUid = "node";
-
 const app = express();
 
 
@@ -67,16 +64,17 @@ if(process.env.NODE_ENV !== 'api')
 app.locals.title = 'IPv6Matrix',
 app.locals.description = 'Tracking IPv6 connectivity around the world',
 app.locals.author = 'University of Southampton GDP 11',
-app.locals.debug = (app.get('env') === "dev");
+app.locals.clientDebug = (app.get('env') === "development");
 
 
-app.listen(app.get('port'), '::', 511, function(){
-	console.log('Node running as NODE_ENV ' + process.env.NODE_ENV);
-	console.log('Express server listening on port ' + app.get('port'));
-	if (app.get('env') !== "dev") {
-		if ('setgid' in process && 'setuid' in process) {
-			process.setgid(nodeUserGid);
-			process.setuid(nodeUserUid);
-		}
-	}
-});
+module.exports = app;
+
+if (require.main === module) {
+    // The service manager owns the account and privileges, before startup.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+        throw new Error('Run the webserver as an unprivileged service user');
+    }
+    app.listen(app.get('port'), '::', 511, function () {
+        console.log('Express server listening on port ' + app.get('port'));
+    });
+}

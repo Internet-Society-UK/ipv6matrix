@@ -111,7 +111,7 @@ async def get_ips(domain, res, sema, conn, subnetDic, typeDic, onMetrics):
                 try:
                     if IP(result).version() == 6:
                         if "ip6Type" in onMetrics:
-                            (valid, id, type) = getIPV6Subnet(ip, subnetDic, typeDic)
+                            (valid, id, type) = getIPV6Subnet(result, subnetDic, typeDic)
                         else:
                             (valid, id, type) = ('n/a', 'n/a', 'n/a')
                         inserted = 1
@@ -163,12 +163,12 @@ async def process_IP(ip, res, conn, sema, config, screen, onMetrics):
             rdns = "n/a"
         try:
             if "ping" not in onMetrics:
-                ping = [ip, 5] + ["n/a"] * 4
+                ping = [ip, int(config.get("ping", "count"))] + [None] * 4
             else:
                 ping = await ping_ip(ip, int(config.get("ping", "count")))
         except Exception as e:
             screen.info(e)
-            ping = [ip, 5] + ["n/a"] * 4
+            ping = [ip, int(config.get("ping", "count"))] + [None] * 4
         ports = await check_tcp_ports(ip, int(config.get("tcp", "timeout")), onMetrics, int(config.get("tcp", "smtpTimeout")))
         if "path" in onMetrics:
             (path, hops) = await trace(ip, type, res, conn, c, config)
@@ -194,9 +194,9 @@ async def ping_ip(ip, count):
     output = await async_ping(ip, count=count, interval=0.2, privileged=True) # For some reason, False gave permission denied.
     if (output.packet_loss == 1):
         # packet_loss is a float from 0 - 1, so 1 means 100% packet loss
-        return([output.address, str(output.packets_sent)] + ["n/a"]*4)
+        return([output.address, output.packets_sent] + [None]*4)
     else:
-        return([output.address, str(output.packets_sent), str(output.min_rtt), str(output.avg_rtt), str(output.max_rtt), str(output.jitter)])
+        return([output.address, output.packets_sent, output.min_rtt, output.avg_rtt, output.max_rtt, output.jitter])
 
 # I did a manual traceroute here to be able to use async again, and prevent shelling out
 # Essentially it sends the packets out with a TTL from 1 to MAXTTL (eg. 30), until they come back as the final destination
@@ -285,8 +285,10 @@ def updateGeoIPs(conn, config, asn_db, city_db):
                 region_name  = response.subdivisions.most_specific.name
                 country_code = response.country.iso_code
                 longitude    = response.location.longitude
-                latitude     = response.location.longitude
-                rs = (city or "n/a", region_name or "n/a", country_code or "n/a", longitude or "n/a", latitude or "n/a")
+                latitude     = response.location.latitude
+                rs = (city or "n/a", region_name or "n/a", country_code or "n/a",
+                      longitude if longitude is not None else "n/a",
+                      latitude if latitude is not None else "n/a")
             except:
                 rs =  tuple(['n/a']*5)
             try:

@@ -13,21 +13,15 @@ def runFeatures(inFile, onFeatures,screen,config, conn):
         # This is for backwards compatibility (and simplicity)
         tlds = set([domain.split(".")[-1] for domain in domains])
         count    = len(domains)
-        screen.info(str(count) + " domains loaded from " + inFile[1])
-        # If the SQLite database already exists, assume we crashed and restart from where we were
-        # Do this by deleting from domains anything already existing in the database
-        # This also allows us to share one database across multiple executions (eg. different input files)
-        c = conn.cursor()
-        c.execute("SELECT domain FROM job WHERE type = 'NTP'")  
-        complete = c.fetchall()
-        complete = set([x[0] for x in complete])
-        domains = list(domains - complete)
-        complete = None # Free memory
-        if len(domains) < count:
-            screen.info("SQLite database already exists, " + str(count - len(domains)) + " domains already crawled. Continuing with the remaining " + str(len(domains)))
+        screen.info("%s domains loaded from %s", count, inFile[1])
         for f in onFeatures:
+            complete = {row[0] for row in conn.execute(
+                "SELECT domain FROM feature_state WHERE feature = ?", (f,)
+            )}
+            pending = sorted(domains - complete)
+            screen.info(f"{f}: {len(pending)} of {count} domains remaining")
             # Go through each domain in chunks, to keep memory footprint lower
-            for group in chunker(domains, int(config.get("domain","chunk_size"))):
+            for group in chunker(pending, int(config.get("domain","chunk_size"))):
                 asyncio.run(getRecordsBulk(f, config, conn, group, screen))
         return tlds
 
@@ -35,30 +29,42 @@ def runFeatures(inFile, onFeatures,screen,config, conn):
 # Ideally it wouldn't need to be chunked, but memory can be an issue.
 # It only looks up MX and NS, guesses NTP and WWW, and inserts them all into an SQLite table for later processing
 async def getRecordsBulk(type, config, conn, domains, screen):
-    c = conn.cursor()
-    if type == 'NTP' or type == "WWW":
-        # These are all generated as regexes, no lookups yet. Just insert them into the job table
-        prefixes = config.get(type, "prefixes").strip().split(',')
-        for prefix in prefixes:
-            rows = []
-            for domain in domains:
-                host = "%s.%s" % (prefix,domain)
-                tld = domain.split(".")[-1]
-                rows.append([type,domain,host,0,tld])
-            conn.executemany("INSERT INTO job (type, domain, host, priority, tld) values (?, ?, ?, ?, ?)", rows);
-            conn.commit()
-    if type == "MX" or type == "NS":
-        # These come from lookups, so look them up.
+    if type not in ("WWW", "NTP", "MX", "NS"):
+        raise ValueError(f"Unsupported feature: {type}")
+    if type in ("MX", "NS"):
         res = Resolver()
         res.lifetime    = 5
         res.timeout     = 2
         res.nameservers = globals.NAMESERVERS
         await checkResolver(res, screen)
         sema = asyncio.Semaphore(int(config.get("domain","semaphore")))
-        output = [getRecords(domain, type, res, c, sema) for domain in domains]
-        await asyncio.gather(*output, return_exceptions=True)
-    conn.commit()
-    c.close()
+    c = conn.cursor()
+    try:
+        # Replace uncheckpointed legacy/partial results atomically. A completed
+        # feature never depends on another feature (including disabled NTP).
+        with conn:
+            c.executemany("DELETE FROM job WHERE type = ? AND domain = ?",
+                          [(type, domain) for domain in domains])
+            if type == "NS":
+                c.executemany("DELETE FROM soa WHERE host = ?", [(domain,) for domain in domains])
+            if type in ("NTP", "WWW"):
+                prefixes = [prefix.strip() for prefix in config.get(type, "prefixes").split(',')]
+                rows = [(type, domain, f"{prefix}.{domain}", 0, domain.split('.')[-1])
+                        for prefix in prefixes for domain in domains]
+                c.executemany("INSERT OR IGNORE INTO job (type, domain, host, priority, tld) VALUES (?, ?, ?, ?, ?)", rows)
+            else:
+                results = await asyncio.gather(
+                    *(getRecords(domain, type, res, c, sema) for domain in domains),
+                    return_exceptions=True,
+                )
+                # Wait for every task before rolling back a shared transaction.
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            c.executemany("INSERT INTO feature_state (domain, feature) VALUES (?, ?)",
+                          [(domain, type) for domain in domains])
+    finally:
+        c.close()
 
 # This function actually looks up DNS records and inserts them.
 async def getRecords(target, recordType, res, c, sema):
@@ -66,7 +72,7 @@ async def getRecords(target, recordType, res, c, sema):
         try:
             answers = await res.resolve(target, recordType)
             answers = [answer.to_text().strip() for answer in answers]
-        except:
+        except (resolver.NXDOMAIN, resolver.NoAnswer):
             if recordType == "MX":
                 answers = ["10 n/a"] # Priority is fake here but saves catching non-int everywhere
             else:
@@ -84,7 +90,7 @@ async def getRecords(target, recordType, res, c, sema):
                 soa = await res.resolve(target, "SOA")
                 soa = soa[0].to_text().strip().split()
                 soa = await processSOA(target, nameservers, c, soa)
-            except:
+            except (resolver.NXDOMAIN, resolver.NoAnswer):
                 soa = ["n/a"]*8
             #processSOA(target, answers, c, soa)
         elif recordType == "A" or recordType =="AAAA":
