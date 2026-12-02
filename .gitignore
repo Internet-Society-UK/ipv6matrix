@@ -1,0 +1,9 @@
+/config.props
+/*mmdb
+/__pycache__
+/crawler.log
+/crawls/
+/domains/
+/all.txt
+/million.txt
+/ips.db

@@ -3,7 +3,7 @@ V6_PREFIX_FILE = 'v6prefix.conf'
 CRAWL_LOG="crawl"
 PROCESSES_MEM_USAGE=0
 
-NAMESERVERS = [ "::1" ]
+NAMESERVERS = [ "127.0.0.1" ]
 
 features = [
             "NS",

@@ -101,12 +101,12 @@ def generateDomains(c, mysqlc, date, tld, screen):
     (SELECT COUNT(*) FROM job JOIN ip6 ON job.host = ip6.host WHERE job.type = 'MX' AND job.domain=d.domain AND (ip6.ip != 'n/a')) as mx_hosts6,
     (SELECT COUNT(*) FROM job JOIN ip4 ON job.host = ip4.host JOIN ip6 ON job.host = ip6.host WHERE job.type = 'NTP' AND job.domain=d.domain AND (ip4.ip || ip6.ip != 'n/an/a')) as ntp_hosts,
     (SELECT COUNT(*) FROM job JOIN ip6 ON job.host = ip6.host WHERE job.type = 'NTP' AND job.domain=d.domain AND (ip6.ip != 'n/a')) as ntp_hosts6,
-    (SELECT COUNT(*) FROM job JOIN ip4 ON ip4.host = job.host JOIN tcp ON ip4.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port80  = "True" AND job.domain=d.domain) as http4,
-    (SELECT COUNT(*) FROM job JOIN ip6 ON ip6.host = job.host JOIN tcp ON ip6.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port80  = "True" AND job.domain=d.domain) as http6,
-    (SELECT COUNT(*) FROM job JOIN ip4 ON ip4.host = job.host JOIN tcp ON ip4.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port443 = "True" AND job.domain=d.domain) as https4,
-    (SELECT COUNT(*) FROM job JOIN ip6 ON ip6.host = job.host JOIN tcp ON ip6.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port443 = "True" AND job.domain=d.domain) as https6,
-    (SELECT COUNT(*) FROM job JOIN ip4 ON ip4.host = job.host JOIN tcp ON ip4.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port25  = "True" AND job.domain=d.domain) as smtp4,
-    (SELECT COUNT(*) FROM job JOIN ip6 ON ip6.host = job.host JOIN tcp ON ip6.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port25  = "True" AND job.domain=d.domain) as smtp6
+    (SELECT COUNT(*) FROM job JOIN ip4 ON ip4.host = job.host JOIN tcp ON ip4.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port80  = "True" AND job.type = 'WWW' AND job.domain=d.domain) as http4,
+    (SELECT COUNT(*) FROM job JOIN ip6 ON ip6.host = job.host JOIN tcp ON ip6.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port80  = "True" AND job.type = 'WWW' AND job.domain=d.domain) as http6,
+    (SELECT COUNT(*) FROM job JOIN ip4 ON ip4.host = job.host JOIN tcp ON ip4.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port443 = "True" AND job.type = 'WWW' AND job.domain=d.domain) as https4,
+    (SELECT COUNT(*) FROM job JOIN ip6 ON ip6.host = job.host JOIN tcp ON ip6.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port443 = "True" AND job.type = 'WWW' AND job.domain=d.domain) as https6,
+    (SELECT COUNT(*) FROM job JOIN ip4 ON ip4.host = job.host JOIN tcp ON ip4.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port25  = "True" AND job.type = 'MX' AND job.domain=d.domain) as smtp4,
+    (SELECT COUNT(*) FROM job JOIN ip6 ON ip6.host = job.host JOIN tcp ON ip6.ip = tcp.ip WHERE tcp.ip != 'n/a' AND port25  = "True" AND job.type = 'MX' AND job.domain=d.domain) as smtp6
     """
     query += "FROM (SELECT DISTINCT domain as domain from job JOIN ip4 ON job.host = ip4.host WHERE tld = ?) as d;"
     c.execute(query, (tld, ))
@@ -118,10 +118,16 @@ def generateDomains(c, mysqlc, date, tld, screen):
     while domains:
         domains   = [(row[0],) + ("ZZ" if row[1] == "n/a" else row[1],) + (row[2:]) for row in domains]
         insertData = [(date,)+row for row in domains]
-        try:
-            mysqlc.executemany("INSERT INTO Domains (date, domain, country, www_hosts, www_hosts6, ns_hosts, ns_hosts6, mx_hosts, mx_hosts6, ntp_hosts, ntp_hosts6, http4, http6, https4, https6, smtp4, smtp6) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", insertData)
-        except Exception as e:
-            screen.info("Exception " + e + " inserting into Domains")
+        count = 1
+        while count <= 3:
+            try:
+                mysqlc.executemany("INSERT INTO Domains (date, domain, country, www_hosts, www_hosts6, ns_hosts, ns_hosts6, mx_hosts, mx_hosts6, ntp_hosts, ntp_hosts6, http4, http6, https4, https6, smtp4, smtp6) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", insertData)
+                break
+            except Exception as e:
+                screen.info("Exception " + str(e) + " inserting into Domains")
+                if count == 3:
+                    screen.info("Aborting")
+                count = count + 1
         #calculate domain penetration for each type
         for row in domains:
             if row[1] not in penData: penData[row[1]] = [0,0,0,0,0,0]
@@ -136,12 +142,15 @@ def generateDomains(c, mysqlc, date, tld, screen):
         domains = c.fetchmany(chunk_size)
     #build and insert domain pen for each country
     insertData = [(date,tld,country)+tuple(data) for country, data in penData.items()]
-    try:
-        mysqlc.executemany("INSERT INTO DomainPenetration (date, tld, country, domains, domains6, www, ns, mx, ntp) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)",insertData)
-    except Exception as e:
-        screen.info("Exception " + e + " inserting into DomainPenetration")
-
-
+    count = 1
+    while count <= 3:
+        try:
+            mysqlc.executemany("INSERT INTO DomainPenetration (date, tld, country, domains, domains6, www, ns, mx, ntp) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)",insertData)
+            break
+        except Exception as e:
+            if count == 3:
+                screen.info("Exception " + str(e) + " inserting into DomainPenetration")
+            count = count + 1
 
 def generateHostData(c, mysqlc, date, tld, feature, screen):
     # Generate HostData

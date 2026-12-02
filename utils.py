@@ -87,7 +87,8 @@ async def checkResolver(res, screen):
     # And sleeps until it can. Preventing a locked resolver causing n/a everywhere.
     while True:
         try:
-            await res.resolve('google.com', 'A')
+            await asyncio.wait_for(res.resolve("google.com", "A"), timeout=5)
+            #await res.resolve('google.com', 'A')
             break
         except Exception as e:
             screen.info("The DNS resolver does not appear to be responding. Waiting 60 seconds. If this message repeats consider restarting the resolver: " + str(e))
