@@ -267,12 +267,21 @@ define(function (require) {
             };
 
             var processData = function(_data) {
+                window.totalHosts4 = {}
+                window.totalHosts6 = {}
+                window.totalDualstack = {}
                 var date, c;
                 for (date in _data) {
+                    window.totalHosts4[date] = 0
+                    window.totalHosts6[date] = 0
+                    window.totalDualstack[date] = 0
                     c = _data[date];
                     for(var i in c){
                         c[i].percentage = c[i].hosts ? c[i].faster / c[i].hosts : 0;
                         c[i].ratio = c[i].ping4 ? c[i].ping6 / c[i].ping4 : 0;
+                        window.totalHosts4[date] += c[i].hosts4
+                        window.totalHosts6[date] += c[i].hosts6
+                        window.totalDualstack[date] += c[i].dualstack
                     }
                 }
             };
@@ -323,7 +332,7 @@ define(function (require) {
                     c = _data[date];
                     for(var i in c){
                         c[i].percentage = c[i].hosts ? c[i].fewer / c[i].hosts : 0;
-                        c[i].ratio = c[i].hops4 ? c[i].hops6 / c[i].hops4 : 0;
+                        c[i].ratio = c[i].hops4 ? c[i].hopratio : 0;
                     }
                 }
             };
@@ -561,9 +570,9 @@ define(function (require) {
 					for(var i in c){
 						c[i].percentage = c[i].hosts ? c[i].hosts6 / c[i].hosts : 0;
 						c[i].pingpercentage = c[i].pinghosts ? c[i].faster / c[i].pinghosts : 0;
-						c[i].pingratio = c[i].ping4 ? c[i].ping6 / c[i].ping4 : 0;
+						c[i].pingratio = c[i].ping4 ? c[i].pingratio : 0;
 						c[i].pathpercentage = c[i].hosts ? c[i].fewer / c[i].hosts : 0;
-						c[i].pathratio = c[i].hops4 ? c[i].hops6 / c[i].hops4 : 0;
+						c[i].pathratio = c[i].hops4 ? c[i].hopratio : 0;
 					}
 				}
 			};

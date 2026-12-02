@@ -2,3 +2,10 @@
 config/dbConfig.json
 node_modules
 **/.DS_Store
+.DS_Store
+config/dbConfig.json
+.env
+node_modules/
+Dockerfile
+docker-compose.yaml
+.dockerignore

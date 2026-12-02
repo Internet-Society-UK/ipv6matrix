@@ -6,8 +6,8 @@ const methodOverride = require('method-override');
 const morgan = require('morgan');
 const errorHandler = require('errorhandler');
 
-const nodeUserGid = "www-data";
-const nodeUserUid = "www-data";
+const nodeUserGid = "node";
+const nodeUserUid = "node";
 
 const app = express();
 

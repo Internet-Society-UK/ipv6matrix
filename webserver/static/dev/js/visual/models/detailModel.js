@@ -27,16 +27,17 @@ define(function (require) {
 		},
 
         setData: function(_data, _url) {
-            var genColumn = function(col) {
+	    var genColumn = function(col) {
                 if (col.aggFunc) {
+                    console.log('generating average', col)
                     if (_.isArray(col.aggFunc)) {
                         var s = '';
                         for(var i=0; i<col.aggFunc.length; i++) {
-                            s += col.aggFunc[i](d3.values(_data[date]),col)+'<br>';
+                            s += col.aggFunc[i](d3.values(_data[date]), col, date)+'<br>';
                         }
                         col.summary[date] = s;
                     } else {
-                        col.summary[date] = col.aggFunc(d3.values(_data[date]),col);
+                        col.summary[date] = col.aggFunc(d3.values(_data[date]), col, date);
                     }
                 }
             };

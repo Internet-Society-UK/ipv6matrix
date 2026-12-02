@@ -57,9 +57,22 @@ define(function (require) {
         aggTotal: function(d, col) {
             return '<span>Total</span><br>' + col.format(d3.sum(d,function(c) { return +c[col.name]; }));
         },
-        aggAvg: function(d, col) {
-            return '<span>Average</span><br>' + col.format(d3.mean(d,function(c) { return +c[col.name]; }));
-        },
+	aggAvg: function(d, col, date) {
+    	    if (col.name === "ping4") {
+	        var total = d.reduce(function(prev, row) { return prev + row[col.name] }, 0)
+		console.log("totalHosts4 " + window.totalHosts4[date]);
+		console.log("totalDualstack " + window.totalDualstack[date]);
+                var avg = total / (window.totalHosts4[date] + window.totalDualstack[date]);
+		console.log("average " + avg);
+                return '<span>Average</span><br>' + col.format(avg);
+    	    } else if (col.name === "ping6") {
+	        var total = d.reduce(function(prev, row) { return prev + row[col.name] }, 0)
+                var avg = total / (window.totalHosts6[date] + window.totalDualstack[date]);
+                return '<span>Average</span><br>' + col.format(avg);
+    	    } else {
+	        return '<span>Average</span><br>' + col.format(d3.mean(d,function(c) { return +c[col.name]; }));
+            }
+    	},
 
 		/* standard descriptions */
 		descGroup: function(g) {
